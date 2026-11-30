@@ -67,6 +67,20 @@ export default function StockTakes() {
 
   const createMutation = useMutation({
     mutationFn: async () => {
+      // Fetched fresh here rather than reusing the component's cached
+      // rawMaterials/finishedGoods/tanks query results — those can go
+      // stale if this page (or tab) has been open a while, or if stock
+      // moved via another device/session since the last refetch, and a
+      // stock take's whole job is to compare counts against an accurate
+      // "system says" baseline. Building that baseline from a stale cache
+      // bakes in a wrong starting number that then shows up as a phantom
+      // variance against a correct physical count.
+      const [freshRawMaterials, freshFinishedGoods, freshTanks] = await Promise.all([
+        db.RawMaterial.list('name', 5000),
+        db.FinishedGood.list('product_name', 5000),
+        db.StorageTank.list('name', 5000),
+      ]);
+
       const stockTake = await db.StockTake.create({
         date: new Date().toISOString().split('T')[0],
         conducted_by: conductedBy || undefined,
@@ -77,7 +91,7 @@ export default function StockTakes() {
       const lines = [];
 
       if (scope.packaging) {
-        for (const mat of rawMaterials.filter(m => m.type === 'packaging')) {
+        for (const mat of freshRawMaterials.filter(m => m.type === 'packaging')) {
           lines.push({
             stock_take_id: stockTake.id, item_type: 'raw_material',
             raw_material_id: mat.id,
@@ -89,7 +103,7 @@ export default function StockTakes() {
       }
 
       if (scope.raw_material) {
-        for (const mat of rawMaterials.filter(m => m.type !== 'packaging')) {
+        for (const mat of freshRawMaterials.filter(m => m.type !== 'packaging')) {
           lines.push({
             stock_take_id: stockTake.id, item_type: 'raw_material',
             raw_material_id: mat.id,
@@ -101,7 +115,7 @@ export default function StockTakes() {
       }
 
       if (scope.finished_good) {
-        for (const fg of finishedGoods) {
+        for (const fg of freshFinishedGoods) {
           if ((fg.product_name || '').toLowerCase().includes('tasting')) continue;
           lines.push({
             stock_take_id: stockTake.id, item_type: 'finished_good',
@@ -116,7 +130,7 @@ export default function StockTakes() {
       }
 
       if (scope.tank) {
-        for (const tank of tanks) {
+        for (const tank of freshTanks) {
           if ((tank.status === 'empty' || !tank.current_volume) && !tank.current_product) continue;
           lines.push({
             stock_take_id: stockTake.id, item_type: 'tank',
@@ -209,10 +223,18 @@ export default function StockTakes() {
           }
           await db.FinishedGood.update(line.finished_good_id, { quantity_bottles: line.counted_quantity, total_lals: newLals });
         } else if (line.item_type === 'tank' && line.tank_id) {
-          const tank = tanks.find(t => t.id === line.tank_id);
-          const newLals = tank?.current_abv ? parseFloat((line.counted_quantity * tank.current_abv / 100).toFixed(3)) : 0;
+          // storage_tank has no total_lals column — every other reader in
+          // the app derives a tank's LALs on the fly from current_volume *
+          // current_abv (see InventoryReport, MovementsReport, exciseCalc,
+          // etc.), so there's nothing to additionally store here. Writing
+          // one anyway made this update() reject the whole batch with a
+          // "column does not exist" error the moment it reached the first
+          // tank line — the actual cause of the stock take never finishing:
+          // every raw_material/finished_good line before it (alphabetically
+          // earlier) had already been applied by the time this threw, but
+          // the loop stopped here, so no tank was ever updated and the
+          // trailing StockTake status update below never ran either.
           const update = { current_volume: line.counted_quantity };
-          if (tank?.current_abv) update.total_lals = newLals;
           if (line.counted_quantity <= 0) update.status = 'empty';
           await db.StorageTank.update(line.tank_id, update);
         }
