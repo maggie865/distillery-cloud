@@ -203,6 +203,49 @@ export default function StockTakes() {
           if (mat?.abv_percent) {
             update.lals = parseFloat((line.counted_quantity * mat.abv_percent / 100).toFixed(3));
           }
+          // Keep the per-lot ledger in sync with the counted total — this
+          // is what distillation's FIFO deduction actually reads from, so
+          // leaving it untouched (as before) let the two silently drift
+          // apart on every stock take.
+          if (Array.isArray(mat?.lots) && mat.lots.length > 0) {
+            const currentLotsTotal = mat.lots.reduce((s, l) => s + (l.quantity_remaining || 0), 0);
+            const delta = parseFloat((line.counted_quantity - currentLotsTotal).toFixed(4));
+            if (delta < 0) {
+              // Shrinkage: deplete the oldest lots first, same FIFO order distillation uses.
+              let remaining = Math.abs(delta);
+              const sorted = [...mat.lots].sort((a, b) => (a.date_received || '').localeCompare(b.date_received || ''));
+              const takeByLot = new Map();
+              for (const lot of sorted) {
+                if (remaining <= 0) break;
+                const take = Math.min(remaining, lot.quantity_remaining || 0);
+                if (take <= 0) continue;
+                takeByLot.set(lot, take);
+                remaining -= take;
+              }
+              update.lots = mat.lots.map(lot => {
+                const take = takeByLot.get(lot);
+                if (!take) return lot;
+                return { ...lot, quantity_remaining: parseFloat(Math.max(0, (lot.quantity_remaining || 0) - take).toFixed(4)) };
+              });
+            } else if (delta > 0) {
+              // Surplus found on count: record it as its own lot instead of
+              // silently folding it into an existing one — same convention
+              // already used for untracked legacy stock ("Opening stock
+              // (pre-lot tracking)").
+              update.lots = [
+                ...mat.lots,
+                {
+                  supplier: 'Stock take adjustment',
+                  lot_number: null,
+                  receiving_id: null,
+                  cost_per_unit: mat.lots[mat.lots.length - 1]?.cost_per_unit || 0,
+                  date_received: format(new Date(), 'yyyy-MM-dd'),
+                  quantity_received: delta,
+                  quantity_remaining: delta,
+                },
+              ];
+            }
+          }
           await db.RawMaterial.update(line.raw_material_id, update);
         } else if (line.item_type === 'finished_good' && line.finished_good_id) {
           const fg = finishedGoods.find(f => f.id === line.finished_good_id);
