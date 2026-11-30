@@ -1,4 +1,3 @@
-import { useMemo } from 'react';
 import { Input } from '@/components/ui/input';
 import { Button } from '@/components/ui/button';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
@@ -35,41 +34,54 @@ export function groupFinishedGoods(finishedGoods = []) {
   );
 }
 
+// Resolves which batch a pallet item actually gets tagged with: the
+// explicitly picked one if any, otherwise FIFO — the oldest batch
+// (`batches` is already sorted oldest-first) with enough stock for the
+// quantity, falling back to the oldest regardless. Used both when only one
+// batch exists (the picker below never even renders then — see its `length
+// > 1` guard) and when the user leaves it on "Any batch (FIFO)". Either way
+// the saved item must carry a real batch_number: nothing that later
+// deducts from a pallet (a dispatch, TakeOffPalletDialog) matches on
+// anything but an exact batch_number, so a null one is permanently
+// invisible to that depletion instead of genuinely "any batch" — this was
+// leaving manually-added stock stuck on the pallet, never dispatchable.
+const resolveFifoBatch = (opt, explicitBatch, qty) => {
+  if (explicitBatch) return explicitBatch;
+  if (!opt?.batches?.length) return null;
+  if (opt.batches.length === 1) return opt.batches[0];
+  return opt.batches.find(b => (b.quantity_bottles || 0) >= qty) || opt.batches[0];
+};
+
 // One row: pick a product+size, optionally a specific batch, and a bottle
 // count. Reports back a resolved pallet_item payload (proportional LALs from
-// whichever FinishedGood batch/batches it's drawn from) via onChange.
+// whichever FinishedGood batch it's drawn from) via onChange.
 export default function PalletItemPicker({ row, onChange, onRemove, productOptions }) {
   const opt = productOptions.find(o => o.key === row.productKey);
-  const batch = opt?.batches.find(b => b.id === row.batchId);
-  const available = batch ? (batch.quantity_bottles || 0) : (opt?.totalAvailable || 0);
+  const explicitBatch = opt?.batches.find(b => b.id === row.batchId);
   const qty = parseInt(row.qty) || 0;
+  const available = explicitBatch ? (explicitBatch.quantity_bottles || 0) : (opt?.totalAvailable || 0);
   const invalid = row.productKey && qty > 0 && qty > available;
 
-  const lalsPerBottle = useMemo(() => {
-    if (!opt) return 0;
-    if (batch) {
-      return (batch.quantity_bottles || 0) > 0 && batch.total_lals ? batch.total_lals / batch.quantity_bottles : 0;
-    }
-    // No specific batch chosen — average across the product's batches
-    const totalLals = opt.batches.reduce((s, b) => s + (b.total_lals || 0), 0);
-    const totalQty = opt.batches.reduce((s, b) => s + (b.quantity_bottles || 0), 0);
-    return totalQty > 0 ? totalLals / totalQty : 0;
-  }, [opt, batch]);
-
-  const resolvedItem = (nextOpt, nextBatch, nextQty) => ({
-    product_name: nextOpt?.product_name,
-    batch_number: nextBatch?.batch_number || null,
-    bottle_size_ml: nextOpt?.bottle_size_ml || null,
-    quantity_bottles: nextQty,
-    total_lals: nextQty > 0 ? parseFloat((nextQty * lalsPerBottle).toFixed(4)) : 0,
-  });
+  const resolvedItem = (nextOpt, nextExplicitBatch, nextQty) => {
+    const nextEffectiveBatch = resolveFifoBatch(nextOpt, nextExplicitBatch, nextQty);
+    const nextLalsPerBottle = nextEffectiveBatch && (nextEffectiveBatch.quantity_bottles || 0) > 0 && nextEffectiveBatch.total_lals
+      ? nextEffectiveBatch.total_lals / nextEffectiveBatch.quantity_bottles
+      : 0;
+    return {
+      product_name: nextOpt?.product_name,
+      batch_number: nextEffectiveBatch?.batch_number || null,
+      bottle_size_ml: nextOpt?.bottle_size_ml || null,
+      quantity_bottles: nextQty,
+      total_lals: nextQty > 0 ? parseFloat((nextQty * nextLalsPerBottle).toFixed(4)) : 0,
+    };
+  };
 
   const set = (field, value) => {
     const next = { ...row, [field]: value };
     if (field === 'productKey') next.batchId = '';
     const nextOpt = field === 'productKey' ? productOptions.find(o => o.key === value) : opt;
-    const nextBatch = field === 'batchId' ? nextOpt?.batches.find(b => b.id === value) : batch;
-    onChange(next, resolvedItem(nextOpt, nextBatch, qty));
+    const nextExplicitBatch = field === 'batchId' ? nextOpt?.batches.find(b => b.id === value) : explicitBatch;
+    onChange(next, resolvedItem(nextOpt, nextExplicitBatch, qty));
   };
 
   return (
@@ -99,7 +111,7 @@ export default function PalletItemPicker({ row, onChange, onRemove, productOptio
           value={row.qty}
           onChange={(e) => {
             const val = e.target.value;
-            onChange({ ...row, qty: val }, resolvedItem(opt, batch, parseInt(val) || 0));
+            onChange({ ...row, qty: val }, resolvedItem(opt, explicitBatch, parseInt(val) || 0));
           }}
           className={invalid ? 'border-destructive' : ''}
         />
