@@ -127,8 +127,18 @@ export default function Distillation() {
 
   const openEdit = (run) => {
     setEditing(run);
-    setSelectedRecipe(null);
-    setScaledIngredients([]);
+    // Repopulate the recipe + scaled-botanicals panel from the run's own
+    // saved product/volume so the deduction guard in updateMutation below
+    // has real data to work with if this run was first saved before those
+    // were known (e.g. created at the maceration stage) and still hasn't
+    // had its ingredients deducted.
+    const matchedRecipe = recipes.find(r => (r.name || '').toLowerCase().trim() === (run.product_name || '').toLowerCase().trim());
+    setSelectedRecipe(matchedRecipe || null);
+    if (matchedRecipe && run.input_volume) {
+      scaleIngredients(matchedRecipe, run.input_volume);
+    } else {
+      setScaledIngredients([]);
+    }
     setForm({
       batch_number: run.batch_number || '',
       date: run.date || new Date().toISOString().split('T')[0],
@@ -370,18 +380,214 @@ export default function Distillation() {
     });
   };
 
+  // Deducts ethanol from source tanks + RawMaterial FIFO lots for a run.
+  // Shared between createMutation and updateMutation (see updateMutation's
+  // guard) so that a run saved without input_volume/allocations yet — then
+  // filled in on a later edit — still gets deducted the first time that
+  // data is actually available, instead of only ever on initial create.
+  const deductEthanolForRun = async (data, payload) => {
+    const lotUsageRows = [];
+    const allocations = (data.source_tank_allocations || []).filter(a => a.tank_id && parseFloat(a.volume) > 0);
+    if (allocations.length > 0 && payload.input_volume && payload.input_abv) {
+      for (const alloc of allocations) {
+        const tank = allTanks.find(t => t.id === alloc.tank_id);
+        if (!tank) continue;
+        const deductVol = parseFloat(alloc.volume) || 0;
+        const newTankVolume = parseFloat(Math.max(0, (tank.current_volume || 0) - deductVol).toFixed(3));
+        await base44.entities.StorageTank.update(alloc.tank_id, {
+          current_volume: newTankVolume,
+          status: newTankVolume <= 0 ? 'empty' : tank.status,
+        });
+        await base44.entities.TankMovement.create({
+          date: data.date || format(new Date(), 'yyyy-MM-dd'),
+          action: 'transfer_out',
+          tank_name: tank.name,
+          volume_litres: parseFloat(deductVol.toFixed(3)),
+          abv: parseFloat(alloc.abv) || tank.current_abv || undefined,
+          lals: parseFloat((deductVol * (parseFloat(alloc.abv) || 0) / 100).toFixed(4)),
+          product: tank.current_product || data.product_name,
+          batch_number: data.batch_number,
+          notes: `Ethanol draw for distillation run ${data.sub_batch_code || data.batch_number}`,
+        });
+      }
+
+      // Deduct ethanol from RawMaterial inventory using FIFO lots
+      // We deduct the actual input volume at the actual input ABV (not converted to 96%)
+      const lalsUsed = payload.input_lals || (payload.input_volume * (payload.input_abv || 0) / 100);
+      const inputVolUsed = payload.input_volume || 0;
+
+      // Find the correct ethanol record by lot code or name match
+      const lotCode = (data.ethanol_lot_code || '').toLowerCase();
+      const allRM = await base44.entities.RawMaterial.list('name', 5000);
+      const ethanolRecord = allRM.find(m => {
+        if ((m.type || '').toLowerCase() !== 'ethanol') return false;
+        if (!lotCode) return true;
+        const mLots = Array.isArray(m.lots) ? m.lots : [];
+        if (mLots.some(l => (l.lot_number || '').toLowerCase().includes(lotCode))) return true;
+        return (m.name || '').toLowerCase().replace(/\s+/g,'').includes(lotCode.replace(/\s+/g,''));
+      }) || allRM.find(m => (m.type || '').toLowerCase() === 'ethanol');
+
+      if (ethanolRecord) {
+        const lots = Array.isArray(ethanolRecord.lots) && ethanolRecord.lots.length > 0
+          ? [...ethanolRecord.lots].sort((a, b) => (a.date_received || '').localeCompare(b.date_received || ''))
+          : null;
+
+        if (lots) {
+          // FIFO: deplete oldest lot first
+          let remaining = inputVolUsed;
+          const updatedLots = lots.map(lot => {
+            if (remaining <= 0) return lot;
+            const take = Math.min(remaining, lot.quantity_remaining || 0);
+            remaining -= take;
+            if (take > 0) {
+              lotUsageRows.push({
+                raw_material_id: ethanolRecord.id,
+                raw_material_name: ethanolRecord.name,
+                ingredient_role: 'ethanol',
+                lot_number: lot.lot_number || null,
+                quantity_consumed: take,
+                unit: ethanolRecord.unit || 'litres',
+              });
+            }
+            return { ...lot, quantity_remaining: parseFloat(Math.max(0, (lot.quantity_remaining || 0) - take).toFixed(4)) };
+          });
+          const newQty = Math.max(0, (ethanolRecord.quantity || 0) - inputVolUsed);
+          const newLals = Math.max(0, (ethanolRecord.lals || 0) - lalsUsed);
+          await base44.entities.RawMaterial.update(ethanolRecord.id, {
+            quantity: parseFloat(newQty.toFixed(4)),
+            lals: parseFloat(newLals.toFixed(4)),
+            lots: updatedLots,
+          });
+        } else {
+          // No lots — just deduct from total
+          if (inputVolUsed > 0) {
+            lotUsageRows.push({
+              raw_material_id: ethanolRecord.id,
+              raw_material_name: ethanolRecord.name,
+              ingredient_role: 'ethanol',
+              lot_number: null,
+              quantity_consumed: inputVolUsed,
+              unit: ethanolRecord.unit || 'litres',
+            });
+          }
+          await base44.entities.RawMaterial.update(ethanolRecord.id, {
+            quantity: parseFloat(Math.max(0, (ethanolRecord.quantity || 0) - inputVolUsed).toFixed(4)),
+            lals: parseFloat(Math.max(0, (ethanolRecord.lals || 0) - lalsUsed).toFixed(4)),
+          });
+        }
+      }
+    }
+    return lotUsageRows;
+  };
+
+  // Deducts botanicals FIFO from RawMaterial lots for a run, using whatever
+  // is currently in `scaledIngredients` (populated from the recipe panel —
+  // see openEdit, handleRecipeSelect, handleVolumeChange). Shared between
+  // createMutation and updateMutation for the same reason as the ethanol
+  // helper above.
+  const deductBotanicalsForRun = async (data) => {
+    const lotUsageRows = [];
+    const usedBotanicalLots = new Set();
+    // Group by RawMaterial id so we do one update per ingredient
+    const rmUpdates = {};
+
+    for (const ing of scaledIngredients) {
+      let remaining = ing.scaledQuantity;
+      for (const lot of ing.lots) {
+        if (remaining <= 0) break;
+        const deduct = Math.min(lot.quantity || 0, remaining);
+        if (deduct <= 0) continue;
+
+        if (lot._rmId && lot._fullLots) {
+          // Update the lots array on the RawMaterial record
+          if (!rmUpdates[lot._rmId]) {
+            rmUpdates[lot._rmId] = {
+              rm: rawMaterials.find(m => m.id === lot._rmId),
+              lotsToDeduct: {}, // lot_number -> amount
+            };
+          }
+          const lotKey = lot.lot_number || '__no_lot__';
+          rmUpdates[lot._rmId].lotsToDeduct[lotKey] = (rmUpdates[lot._rmId].lotsToDeduct[lotKey] || 0) + deduct;
+        } else if (lot._rmId) {
+          // No lots array — just deduct from total
+          if (!rmUpdates[lot._rmId]) {
+            rmUpdates[lot._rmId] = { rm: rawMaterials.find(m => m.id === lot._rmId), directDeduct: 0 };
+          }
+          rmUpdates[lot._rmId].directDeduct = (rmUpdates[lot._rmId].directDeduct || 0) + deduct;
+        }
+
+        if (lot.lot_number) usedBotanicalLots.add(`${ing.name} (${lot.lot_number})`);
+        else usedBotanicalLots.add(ing.name);
+        lotUsageRows.push({
+          raw_material_id: lot._rmId || null,
+          raw_material_name: ing.name,
+          ingredient_role: 'botanical',
+          lot_number: lot.lot_number || null,
+          quantity_consumed: deduct,
+          unit: ing.unit || null,
+        });
+        remaining -= deduct;
+      }
+    }
+
+    // Apply all RawMaterial updates
+    for (const [rmId, update] of Object.entries(rmUpdates)) {
+      const rm = update.rm;
+      if (!rm) continue;
+      if (update.lotsToDeduct && Array.isArray(rm.lots)) {
+        // Update lots array
+        const updatedLots = rm.lots.map(lot => {
+          const lotKey = lot.lot_number || '__no_lot__';
+          const deduct = update.lotsToDeduct[lotKey] || 0;
+          if (deduct <= 0) return lot;
+          return { ...lot, quantity_remaining: parseFloat(Math.max(0, (lot.quantity_remaining || 0) - deduct).toFixed(4)) };
+        });
+        const totalDeducted = Object.values(update.lotsToDeduct).reduce((s, v) => s + v, 0);
+        await base44.entities.RawMaterial.update(rmId, {
+          quantity: parseFloat(Math.max(0, (rm.quantity || 0) - totalDeducted).toFixed(4)),
+          lots: updatedLots,
+        });
+      } else if (update.directDeduct) {
+        await base44.entities.RawMaterial.update(rmId, {
+          quantity: parseFloat(Math.max(0, (rm.quantity || 0) - update.directDeduct).toFixed(4)),
+        });
+      }
+    }
+
+    // Patch the SubBatch with captured botanical lot codes so BatchTracker can display them
+    if (usedBotanicalLots.size > 0 && data.batch_number && data.sub_batch_code) {
+      const subBatchList = await base44.entities.SubBatch.filter({ sub_batch_code: data.sub_batch_code });
+      if (subBatchList.length > 0) {
+        await base44.entities.SubBatch.update(subBatchList[0].id, {
+          botanical_lots: [...usedBotanicalLots].join(', '),
+        });
+      }
+    }
+
+    return lotUsageRows;
+  };
+
+  // Persists the structured lot-usage rows collected by the two helpers
+  // above. Deliberately isolated in its own try/catch: the run and every
+  // stock deduction have already succeeded by this point, and a failure
+  // here must never roll back or appear to fail the whole save — it would
+  // only leave this run's lot detail incomplete, not corrupt anything.
+  const persistLotUsage = async (runId, lotUsageRows) => {
+    if (!runId || lotUsageRows.length === 0) return;
+    try {
+      for (const row of lotUsageRows) {
+        await base44.entities.DistillationRunLotUsage.create({ ...row, distillation_run_id: runId });
+      }
+    } catch (err) {
+      console.error('Failed to record structured lot usage for distillation run', runId, err);
+      toast.error('Run saved, but lot detail logging failed — check console');
+    }
+  };
+
   const createMutation = useMutation({
     mutationFn: async (data) => {
       const payload = buildPayload(data);
       const newRun = await base44.entities.DistillationRun.create(payload);
-
-      // Structured per-ingredient lot consumption, collected alongside the
-      // existing FIFO depletion below and persisted once at the end (see
-      // distillation_run_lot_usage) — same rigor ethanol's lot code already
-      // had, extended to every ingredient including ethanol's own
-      // multi-lot FIFO split, which the single ethanol_lot_code column
-      // never captured.
-      const lotUsageRows = [];
 
       // Create SubBatch record if a master batch and sub-batch code are set
       if (data.batch_number && data.sub_batch_code) {
@@ -402,192 +608,15 @@ export default function Distillation() {
         }
       }
 
-      // Deduct allocated volume from each source tank (per-tank quantities)
-      const allocations = (data.source_tank_allocations || []).filter(a => a.tank_id && parseFloat(a.volume) > 0);
-      if (allocations.length > 0 && payload.input_volume && payload.input_abv) {
-        for (const alloc of allocations) {
-          const tank = allTanks.find(t => t.id === alloc.tank_id);
-          if (!tank) continue;
-          const deductVol = parseFloat(alloc.volume) || 0;
-          const newTankVolume = parseFloat(Math.max(0, (tank.current_volume || 0) - deductVol).toFixed(3));
-          await base44.entities.StorageTank.update(alloc.tank_id, {
-            current_volume: newTankVolume,
-            status: newTankVolume <= 0 ? 'empty' : tank.status,
-          });
-          await base44.entities.TankMovement.create({
-            date: data.date || format(new Date(), 'yyyy-MM-dd'),
-            action: 'transfer_out',
-            tank_name: tank.name,
-            volume_litres: parseFloat(deductVol.toFixed(3)),
-            abv: parseFloat(alloc.abv) || tank.current_abv || undefined,
-            lals: parseFloat((deductVol * (parseFloat(alloc.abv) || 0) / 100).toFixed(4)),
-            product: tank.current_product || data.product_name,
-            batch_number: data.batch_number,
-            notes: `Ethanol draw for distillation run ${data.sub_batch_code || data.batch_number}`,
-          });
-        }
-
-        // Deduct ethanol from RawMaterial inventory using FIFO lots
-        // We deduct the actual input volume at the actual input ABV (not converted to 96%)
-        const lalsUsed = payload.input_lals || (payload.input_volume * (payload.input_abv || 0) / 100);
-        const inputVolUsed = payload.input_volume || 0;
-
-        // Find the correct ethanol record by lot code or name match
-        const lotCode = (data.ethanol_lot_code || '').toLowerCase();
-        const allRM = await base44.entities.RawMaterial.list('name', 5000);
-        const ethanolRecord = allRM.find(m => {
-          if ((m.type || '').toLowerCase() !== 'ethanol') return false;
-          if (!lotCode) return true;
-          const mLots = Array.isArray(m.lots) ? m.lots : [];
-          if (mLots.some(l => (l.lot_number || '').toLowerCase().includes(lotCode))) return true;
-          return (m.name || '').toLowerCase().replace(/\s+/g,'').includes(lotCode.replace(/\s+/g,''));
-        }) || allRM.find(m => (m.type || '').toLowerCase() === 'ethanol');
-
-        if (ethanolRecord) {
-          const lots = Array.isArray(ethanolRecord.lots) && ethanolRecord.lots.length > 0
-            ? [...ethanolRecord.lots].sort((a, b) => (a.date_received || '').localeCompare(b.date_received || ''))
-            : null;
-
-          if (lots) {
-            // FIFO: deplete oldest lot first
-            let remaining = inputVolUsed;
-            const updatedLots = lots.map(lot => {
-              if (remaining <= 0) return lot;
-              const take = Math.min(remaining, lot.quantity_remaining || 0);
-              remaining -= take;
-              if (take > 0) {
-                lotUsageRows.push({
-                  raw_material_id: ethanolRecord.id,
-                  raw_material_name: ethanolRecord.name,
-                  ingredient_role: 'ethanol',
-                  lot_number: lot.lot_number || null,
-                  quantity_consumed: take,
-                  unit: ethanolRecord.unit || 'litres',
-                });
-              }
-              return { ...lot, quantity_remaining: parseFloat(Math.max(0, (lot.quantity_remaining || 0) - take).toFixed(4)) };
-            });
-            const newQty = Math.max(0, (ethanolRecord.quantity || 0) - inputVolUsed);
-            const newLals = Math.max(0, (ethanolRecord.lals || 0) - lalsUsed);
-            await base44.entities.RawMaterial.update(ethanolRecord.id, {
-              quantity: parseFloat(newQty.toFixed(4)),
-              lals: parseFloat(newLals.toFixed(4)),
-              lots: updatedLots,
-            });
-          } else {
-            // No lots — just deduct from total
-            if (inputVolUsed > 0) {
-              lotUsageRows.push({
-                raw_material_id: ethanolRecord.id,
-                raw_material_name: ethanolRecord.name,
-                ingredient_role: 'ethanol',
-                lot_number: null,
-                quantity_consumed: inputVolUsed,
-                unit: ethanolRecord.unit || 'litres',
-              });
-            }
-            await base44.entities.RawMaterial.update(ethanolRecord.id, {
-              quantity: parseFloat(Math.max(0, (ethanolRecord.quantity || 0) - inputVolUsed).toFixed(4)),
-              lals: parseFloat(Math.max(0, (ethanolRecord.lals || 0) - lalsUsed).toFixed(4)),
-            });
-          }
-        }
-      }
-
-      // FIFO stock depletion only on create (when ingredients are scaled)
-      // Deplete botanical lots FIFO and capture lot codes for batch traceability
-      const usedBotanicalLots = new Set();
-      // Group by RawMaterial id so we do one update per ingredient
-      const rmUpdates = {};
-
-      for (const ing of scaledIngredients) {
-        let remaining = ing.scaledQuantity;
-        for (const lot of ing.lots) {
-          if (remaining <= 0) break;
-          const deduct = Math.min(lot.quantity || 0, remaining);
-          if (deduct <= 0) continue;
-
-          if (lot._rmId && lot._fullLots) {
-            // Update the lots array on the RawMaterial record
-            if (!rmUpdates[lot._rmId]) {
-              rmUpdates[lot._rmId] = {
-                rm: rawMaterials.find(m => m.id === lot._rmId),
-                lotsToDeduct: {}, // lot_number -> amount
-              };
-            }
-            const lotKey = lot.lot_number || '__no_lot__';
-            rmUpdates[lot._rmId].lotsToDeduct[lotKey] = (rmUpdates[lot._rmId].lotsToDeduct[lotKey] || 0) + deduct;
-          } else if (lot._rmId) {
-            // No lots array — just deduct from total
-            if (!rmUpdates[lot._rmId]) {
-              rmUpdates[lot._rmId] = { rm: rawMaterials.find(m => m.id === lot._rmId), directDeduct: 0 };
-            }
-            rmUpdates[lot._rmId].directDeduct = (rmUpdates[lot._rmId].directDeduct || 0) + deduct;
-          }
-
-          if (lot.lot_number) usedBotanicalLots.add(`${ing.name} (${lot.lot_number})`);
-          else usedBotanicalLots.add(ing.name);
-          lotUsageRows.push({
-            raw_material_id: lot._rmId || null,
-            raw_material_name: ing.name,
-            ingredient_role: 'botanical',
-            lot_number: lot.lot_number || null,
-            quantity_consumed: deduct,
-            unit: ing.unit || null,
-          });
-          remaining -= deduct;
-        }
-      }
-
-      // Apply all RawMaterial updates
-      for (const [rmId, update] of Object.entries(rmUpdates)) {
-        const rm = update.rm;
-        if (!rm) continue;
-        if (update.lotsToDeduct && Array.isArray(rm.lots)) {
-          // Update lots array
-          const updatedLots = rm.lots.map(lot => {
-            const lotKey = lot.lot_number || '__no_lot__';
-            const deduct = update.lotsToDeduct[lotKey] || 0;
-            if (deduct <= 0) return lot;
-            return { ...lot, quantity_remaining: parseFloat(Math.max(0, (lot.quantity_remaining || 0) - deduct).toFixed(4)) };
-          });
-          const totalDeducted = Object.values(update.lotsToDeduct).reduce((s, v) => s + v, 0);
-          await base44.entities.RawMaterial.update(rmId, {
-            quantity: parseFloat(Math.max(0, (rm.quantity || 0) - totalDeducted).toFixed(4)),
-            lots: updatedLots,
-          });
-        } else if (update.directDeduct) {
-          await base44.entities.RawMaterial.update(rmId, {
-            quantity: parseFloat(Math.max(0, (rm.quantity || 0) - update.directDeduct).toFixed(4)),
-          });
-        }
-      }
-
-      // Patch the SubBatch with captured botanical lot codes so BatchTracker can display them
-      if (usedBotanicalLots.size > 0 && data.batch_number && data.sub_batch_code) {
-        const subBatchList = await base44.entities.SubBatch.filter({ sub_batch_code: data.sub_batch_code });
-        if (subBatchList.length > 0) {
-          await base44.entities.SubBatch.update(subBatchList[0].id, {
-            botanical_lots: [...usedBotanicalLots].join(', '),
-          });
-        }
-      }
-
-      // Persist the structured lot-usage rows collected above. Deliberately
-      // isolated in its own try/catch: the run and every stock deduction
-      // above have already succeeded by this point, and a failure here
-      // must never roll back or appear to fail the whole save — it would
-      // only leave this run's lot detail incomplete, not corrupt anything.
-      if (newRun?.id && lotUsageRows.length > 0) {
-        try {
-          for (const row of lotUsageRows) {
-            await base44.entities.DistillationRunLotUsage.create({ ...row, distillation_run_id: newRun.id });
-          }
-        } catch (err) {
-          console.error('Failed to record structured lot usage for distillation run', newRun.id, err);
-          toast.error('Run saved, but lot detail logging failed — check console');
-        }
-      }
+      // A brand-new run can never already have lot-usage rows, so always
+      // deduct whatever ingredient data is available right now (ethanol
+      // and/or botanicals) — same helpers updateMutation uses to backfill
+      // a run that's filled in later instead of all at once.
+      const lotUsageRows = [
+        ...await deductEthanolForRun(data, payload),
+        ...await deductBotanicalsForRun(data),
+      ];
+      await persistLotUsage(newRun?.id, lotUsageRows);
 
       // Note: hearts are credited to destination tank via CompleteDistillationDialog
       // Do NOT credit here to avoid double-counting
@@ -608,12 +637,31 @@ export default function Distillation() {
     mutationFn: async (data) => {
       const payload = buildPayload(data);
 
+      // A run can be created at the maceration stage before its input
+      // volume/ethanol lot or recipe are known, then filled in on a later
+      // edit — in that case ingredients were never deducted on create, so
+      // check what's already been logged for this run and deduct whichever
+      // role (ethanol / botanical) is still missing, now that the data for
+      // it exists. A run that was fully deducted on create already has
+      // both roles logged, so this is a no-op for the normal case.
+      const existingUsage = await base44.entities.DistillationRunLotUsage.filter({ distillation_run_id: editing.id });
+      const lotUsageRows = [];
+      if (!existingUsage.some(u => u.ingredient_role === 'ethanol')) {
+        lotUsageRows.push(...await deductEthanolForRun(data, payload));
+      }
+      if (!existingUsage.some(u => u.ingredient_role === 'botanical')) {
+        lotUsageRows.push(...await deductBotanicalsForRun(data));
+      }
+      await persistLotUsage(editing.id, lotUsageRows);
+
       // Note: hearts tank credits are managed by CompleteDistillationDialog only
       // Editing a run does not change tank volumes to avoid double-counting
       await base44.entities.DistillationRun.update(editing.id, payload);
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['distillationRuns'] });
+      queryClient.invalidateQueries({ queryKey: ['rawMaterials'] });
+      queryClient.invalidateQueries({ queryKey: ['rawMaterials-ethanol'] });
       queryClient.invalidateQueries({ queryKey: ['storageTanks'] });
       queryClient.invalidateQueries({ queryKey: ['tankMovements'] });
       setOpen(false);
