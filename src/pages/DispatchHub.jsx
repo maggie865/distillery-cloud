@@ -195,25 +195,38 @@ export default function DispatchHub() {
       // ambiguous whenever that batch has more than one shipment row at
       // this location, or exists here in more than one bottle size —
       // routine, since every transfer creates its own row (see
-      // TransferTo3PLDialog) — and silently corrupted whichever row the
-      // old .find() happened to land on instead of this dispatch's actual
-      // size. resolve3PLWarehouseStockRow matches on size too and picks
-      // the same FIFO-oldest row a fresh allocation against this batch
-      // would offer.
+      // TransferTo3PLDialog). resolve3PLWarehouseStockRow used to pick a
+      // single FIFO-oldest row and deduct only from that one — the same
+      // "only ever touches the first matching row" shape as the
+      // deductFromPallet bug fixed for pallets, here applied to warehouse
+      // stock instead. Confirmed live on a batch with two shipment rows at
+      // this location where 168 bottles across 16 real sales never
+      // reduced either row's recorded quantity at all. Now depletes
+      // oldest-row-first across every matching row instead, the same
+      // pattern TakeOffPalletDialog and deductFromPallet already use.
       const candidates = await db.WarehouseStock.filter({ product_name: dispatch.product_name, batch_number: dispatch.batch_number, bottle_size_ml: dispatch.bottle_size_ml });
-      const existing = resolve3PLWarehouseStockRow(candidates, { product_name: dispatch.product_name, batch_number: dispatch.batch_number, bottle_size_ml: dispatch.bottle_size_ml, location: loc });
-      if (existing) {
-        // Clamped to 0 rather than going negative, same as the Bluff branch
-        // below — but clamping silently absorbs an overdraft with no trace
-        // of it ever happening. Surface it: it means more has been
-        // dispatched from this batch/size than this warehouse ever actually
-        // held, which should never be possible and is worth investigating.
-        const shortfall = qty - (existing.quantity_bottles || 0);
-        const newQty = Math.max(0, (existing.quantity_bottles || 0) - qty);
-        const newLals = Math.max(0, parseFloat(((existing.total_lals || 0) - lals).toFixed(4)));
-        await db.WarehouseStock.update(existing.id, { quantity_bottles: newQty, total_lals: newLals });
-        if (shortfall > 0) {
-          toast.warning(`Dispatched ${qty} of ${dispatch.product_name} batch ${dispatch.batch_number} (${dispatch.bottle_size_ml}ml), but only ${existing.quantity_bottles || 0} was recorded at ${loc} — ${shortfall} more than that warehouse actually had on record. Worth investigating this batch's stock history.`);
+      const matches = candidates.filter(ws => (ws.warehouse_location || 'Auckland 3PL') === loc && ws.status !== 'in_transit');
+      if (matches.length > 0) {
+        const sorted = [...matches].sort((a, b) => new Date(a.date_transferred_in || a.created_at) - new Date(b.date_transferred_in || b.created_at));
+        let remaining = qty;
+        for (const row of sorted) {
+          if (remaining <= 0) break;
+          const take = Math.min(remaining, row.quantity_bottles || 0);
+          if (take <= 0) continue;
+          const rowLalsPerBottle = (row.quantity_bottles || 0) > 0 && row.total_lals ? row.total_lals / row.quantity_bottles : 0;
+          await db.WarehouseStock.update(row.id, {
+            quantity_bottles: (row.quantity_bottles || 0) - take,
+            total_lals: parseFloat(Math.max(0, (row.total_lals || 0) - take * rowLalsPerBottle).toFixed(4)),
+          });
+          remaining -= take;
+        }
+        if (remaining > 0) {
+          // Clamped rather than going negative — but clamping silently
+          // absorbed an overdraft with no trace of it ever happening.
+          // Surfacing it: more has been dispatched from this batch/size
+          // than this warehouse ever actually held across all its rows
+          // combined, which should never be possible.
+          toast.warning(`Dispatched ${qty} of ${dispatch.product_name} batch ${dispatch.batch_number} (${dispatch.bottle_size_ml}ml), but only ${qty - remaining} was recorded at ${loc} — ${remaining} more than that warehouse actually had on record. Worth investigating this batch's stock history.`);
         }
       } else {
         toast.warning(`No matching 3PL stock found for ${dispatch.product_name} batch ${dispatch.batch_number} (${dispatch.bottle_size_ml}ml) at ${loc} — dispatch saved, but no warehouse quantity was decremented.`);
