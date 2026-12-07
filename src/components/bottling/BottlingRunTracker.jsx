@@ -5,6 +5,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Badge } from '@/components/ui/badge';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog';
 import { Plus, Minus, Check, ArrowLeft, FlaskConical, Package, PackageCheck } from 'lucide-react';
 import { toast } from 'sonner';
 
@@ -79,6 +80,7 @@ export default function BottlingRunTracker({ run, onComplete, onCancel, isComple
   const [tastingCount, setTastingCount] = useState(0);
   const [showFinish, setShowFinish] = useState(false);
   const [extraBottles, setExtraBottles] = useState('0');
+  const [showCancelConfirm, setShowCancelConfirm] = useState(false);
 
   // Load saved draft on mount
   useEffect(() => {
@@ -131,6 +133,23 @@ export default function BottlingRunTracker({ run, onComplete, onCancel, isComple
       extraBottles: extraCount,
       tastingBottles: tastingCount,
     });
+  };
+
+  // Abandons the run once bottling's already started — e.g. the team began
+  // but didn't end up bottling anything. "Finish Bottling" can't be used
+  // for this: it refuses to save with zero cases/extra bottles, which
+  // previously left no way out of the active screen at all. Skips the
+  // confirmation when there's nothing counted yet to lose.
+  const handleCancelRun = () => {
+    localStorage.removeItem(DRAFT_KEY(run));
+    onCancel();
+  };
+  const requestCancelRun = () => {
+    if (caseCount === 0 && tastingCount === 0 && extraCount === 0) {
+      handleCancelRun();
+    } else {
+      setShowCancelConfirm(true);
+    }
   };
 
   // ── PRE-START SCREEN ──────────────────────────────────────────────────────
@@ -218,8 +237,15 @@ export default function BottlingRunTracker({ run, onComplete, onCancel, isComple
 
       {/* Run header */}
       <Card className="p-4 bg-primary/10 border-primary/20">
-        <p className="text-xs text-muted-foreground">{run?.batch_code} · {bottlesMl}ml · {bottlesPerCase} btls/case</p>
-        <h2 className="text-xl font-bold font-display">{run?.product_name}</h2>
+        <div className="flex items-start justify-between gap-2">
+          <div>
+            <p className="text-xs text-muted-foreground">{run?.batch_code} · {bottlesMl}ml · {bottlesPerCase} btls/case</p>
+            <h2 className="text-xl font-bold font-display">{run?.product_name}</h2>
+          </div>
+          <Button variant="ghost" size="sm" className="text-muted-foreground -mr-2 -mt-1" onClick={requestCancelRun}>
+            <ArrowLeft className="w-4 h-4 mr-1" />Cancel Run
+          </Button>
+        </div>
         <div className="flex flex-wrap gap-1.5 mt-2">
           {(run?.staff || []).map((name, i) => (
             <Badge key={i} variant="outline" className="text-xs">{name}</Badge>
@@ -372,6 +398,25 @@ export default function BottlingRunTracker({ run, onComplete, onCancel, isComple
           </div>
         </DialogContent>
       </Dialog>
+
+      {/* Cancel-run confirmation — only shown when something's already been
+          counted, so abandoning a run with nothing recorded is instant. */}
+      <AlertDialog open={showCancelConfirm} onOpenChange={setShowCancelConfirm}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Cancel this bottling run?</AlertDialogTitle>
+            <AlertDialogDescription>
+              You've counted {caseCount} case{caseCount !== 1 ? 's' : ''}{tastingCount > 0 ? ` and ${tastingCount} tasting bottle${tastingCount !== 1 ? 's' : ''}` : ''} so far — none of this will be saved to stock. This can't be undone.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Keep Counting</AlertDialogCancel>
+            <AlertDialogAction onClick={handleCancelRun} className="bg-destructive hover:bg-destructive/90">
+              Cancel Run
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 }
