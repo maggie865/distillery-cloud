@@ -76,9 +76,15 @@ export default function BottlingFloor() {
     }
   }, [activeRun]);
 
-  // The pallet currently being stacked is sticky across runs — chosen once
-  // (or after "Complete Pallet"), then reused for every run until changed,
-  // so it survives reloads the same way the active run itself does.
+  // The pallet currently being stacked is a shared, server-side flag
+  // (pallet.is_active_bottling_pallet) — not per-device state. It used to
+  // live only in localStorage, so a different device (or a cleared/private
+  // browser) finishing a run had no idea a pallet had been chosen
+  // elsewhere: that run's output saved with no pallet attached at all,
+  // even though the stock itself was recorded correctly. localStorage is
+  // now just a same-device cache for instant UI on first paint, before the
+  // pallets query has loaded; the server flag is authoritative once it has
+  // and overrides whatever's cached locally.
   useEffect(() => {
     try {
       const saved = localStorage.getItem(CURRENT_PALLET_KEY);
@@ -87,12 +93,31 @@ export default function BottlingFloor() {
   }, []);
 
   useEffect(() => {
+    if (!pallets || pallets.length === 0) return; // not loaded yet
+    const active = pallets.find(p => p.is_active_bottling_pallet);
+    setCurrentPalletId(active ? active.id : null);
+  }, [pallets]);
+
+  useEffect(() => {
     if (currentPalletId) {
       localStorage.setItem(CURRENT_PALLET_KEY, currentPalletId);
     } else {
       localStorage.removeItem(CURRENT_PALLET_KEY);
     }
   }, [currentPalletId]);
+
+  // Persists which pallet is "current" server-side so every device agrees,
+  // instead of each one trusting only its own localStorage.
+  const setServerActiveBottlingPallet = async (newPalletId) => {
+    const previouslyActive = pallets.filter(p => p.is_active_bottling_pallet && p.id !== newPalletId);
+    for (const p of previouslyActive) {
+      await db.Pallet.update(p.id, { is_active_bottling_pallet: false });
+    }
+    if (newPalletId) {
+      await db.Pallet.update(newPalletId, { is_active_bottling_pallet: true });
+    }
+    queryClient.invalidateQueries({ queryKey: ['pallets'] });
+  };
 
   const { data: masterBatches = [] } = useQuery({
     queryKey: ['masterBatches'],
@@ -284,9 +309,9 @@ export default function BottlingFloor() {
     }
     if (match.status === 'emptied') {
       await reactivatePalletIfEmptied(match.id);
-      queryClient.invalidateQueries({ queryKey: ['pallets'] });
     }
     setCurrentPalletId(match.id);
+    await setServerActiveBottlingPallet(match.id);
     if (quickCreateMode === 'start') {
       doStartRun();
     } else {
@@ -294,8 +319,9 @@ export default function BottlingFloor() {
     }
   };
 
-  const handlePalletCreated = (pallet) => {
+  const handlePalletCreated = async (pallet) => {
     setCurrentPalletId(pallet.id);
+    await setServerActiveBottlingPallet(pallet.id);
     if (quickCreateMode === 'start') {
       doStartRun();
     } else {
@@ -306,7 +332,7 @@ export default function BottlingFloor() {
   const completePalletMutation = useMutation({
     mutationFn: async () => {
       if (!currentPalletId) return;
-      await db.Pallet.update(currentPalletId, { status: 'full' });
+      await db.Pallet.update(currentPalletId, { status: 'full', is_active_bottling_pallet: false });
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['pallets'] });
