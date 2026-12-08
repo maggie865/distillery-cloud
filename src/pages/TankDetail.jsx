@@ -12,7 +12,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/u
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs';
 import {
   ArrowLeft, Pencil, Droplets, Percent, Wine, ClipboardList, Ruler, ArrowRightLeft,
-  SlidersHorizontal, Settings2, StickyNote, CheckCircle2, Droplet, Sparkles, FileText,
+  SlidersHorizontal, Settings2, StickyNote, CheckCircle2, XCircle, Droplet, Sparkles, FileText,
   Printer, PlayCircle,
 } from 'lucide-react';
 import { format, parseISO, intervalToDuration, formatDuration, isToday, isTomorrow } from 'date-fns';
@@ -200,6 +200,26 @@ export default function TankDetail() {
     onError: (e) => toast.error(e.message),
   });
 
+  // The reverse of markReadyMutation — previously the only way to turn
+  // is_ready_for_bottling back off from this page was indirectly, by
+  // emptying or transferring the tank (both clear it as a side effect).
+  // There was no direct action for simply changing your mind.
+  const markNotReadyMutation = useMutation({
+    mutationFn: async () => {
+      await db.StorageTank.update(tank.id, { is_ready_for_bottling: false });
+      await db.TankMovement.create({
+        date: new Date().toISOString().split('T')[0],
+        action: 'ready',
+        tank_name: tank.name,
+        volume_litres: 0,
+        operator: userName || null,
+        notes: 'Unmarked ready for bottling',
+      });
+    },
+    onSuccess: () => { invalidateTank(); toast.success('Tank unmarked as ready for bottling'); },
+    onError: (e) => toast.error(e.message),
+  });
+
   const completeCleaningMutation = useMutation({
     mutationFn: async () => {
       await db.StorageTank.update(tank.id, { status: 'empty' });
@@ -273,8 +293,12 @@ export default function TankDetail() {
       },
     });
   }
-  if (isAdmin && tank.purpose === 'final_product_storage' && tank.status === 'in_use' && !tank.is_ready_for_bottling) {
-    actions.push({ key: 'ready', label: 'Mark as Ready', icon: CheckCircle2, onClick: () => markReadyMutation.mutate() });
+  if (isAdmin && tank.purpose === 'final_product_storage' && tank.status === 'in_use') {
+    if (!tank.is_ready_for_bottling) {
+      actions.push({ key: 'ready', label: 'Mark as Ready', icon: CheckCircle2, onClick: () => markReadyMutation.mutate() });
+    } else {
+      actions.push({ key: 'notReady', label: 'Mark as Not Ready', icon: XCircle, onClick: () => markNotReadyMutation.mutate() });
+    }
   }
   if (isAdmin && !isEmpty && tank.status !== 'maintenance') {
     actions.push({
