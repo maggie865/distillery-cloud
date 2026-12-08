@@ -93,31 +93,12 @@ export default function BottlingFloor() {
   }, []);
 
   useEffect(() => {
-    if (!pallets || pallets.length === 0) return; // not loaded yet
-    const active = pallets.find(p => p.is_active_bottling_pallet);
-    setCurrentPalletId(active ? active.id : null);
-  }, [pallets]);
-
-  useEffect(() => {
     if (currentPalletId) {
       localStorage.setItem(CURRENT_PALLET_KEY, currentPalletId);
     } else {
       localStorage.removeItem(CURRENT_PALLET_KEY);
     }
   }, [currentPalletId]);
-
-  // Persists which pallet is "current" server-side so every device agrees,
-  // instead of each one trusting only its own localStorage.
-  const setServerActiveBottlingPallet = async (newPalletId) => {
-    const previouslyActive = pallets.filter(p => p.is_active_bottling_pallet && p.id !== newPalletId);
-    for (const p of previouslyActive) {
-      await db.Pallet.update(p.id, { is_active_bottling_pallet: false });
-    }
-    if (newPalletId) {
-      await db.Pallet.update(newPalletId, { is_active_bottling_pallet: true });
-    }
-    queryClient.invalidateQueries({ queryKey: ['pallets'] });
-  };
 
   const { data: masterBatches = [] } = useQuery({
     queryKey: ['masterBatches'],
@@ -159,6 +140,28 @@ export default function BottlingFloor() {
     queryFn: () => db.Pallet.list('-created_at', 5000),
   });
   const currentPallet = pallets.find(p => p.id === currentPalletId) || null;
+
+  // Syncs "current pallet" from the server flag once pallets have loaded,
+  // overriding whatever's cached in localStorage — see the comment above
+  // where that cache is read on mount.
+  useEffect(() => {
+    if (!pallets || pallets.length === 0) return; // not loaded yet
+    const active = pallets.find(p => p.is_active_bottling_pallet);
+    setCurrentPalletId(active ? active.id : null);
+  }, [pallets]);
+
+  // Persists which pallet is "current" server-side so every device agrees,
+  // instead of each one trusting only its own localStorage.
+  const setServerActiveBottlingPallet = async (newPalletId) => {
+    const previouslyActive = pallets.filter(p => p.is_active_bottling_pallet && p.id !== newPalletId);
+    for (const p of previouslyActive) {
+      await db.Pallet.update(p.id, { is_active_bottling_pallet: false });
+    }
+    if (newPalletId) {
+      await db.Pallet.update(newPalletId, { is_active_bottling_pallet: true });
+    }
+    queryClient.invalidateQueries({ queryKey: ['pallets'] });
+  };
 
   const createPreUseRecords = async (recordsList) => {
     setPreUseSaving(true);
