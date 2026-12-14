@@ -10,6 +10,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog';
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
+import { Checkbox } from '@/components/ui/checkbox';
 import { Truck, PackageCheck, MapPin, Trash2, Search, Map as MapIcon, Pencil, RotateCcw, ArrowRightLeft, Plus, Store, FileCheck, RefreshCw, AlertTriangle, CalendarClock } from 'lucide-react';
 import MobileCard, { MobileCardGrid, MobileDetailRow } from '@/components/shared/MobileCard';
 import { format } from 'date-fns';
@@ -81,6 +82,8 @@ export default function DispatchHub() {
   const [returnPalletChoice, setReturnPalletChoice] = useState('');
   const [deletePalletChoice, setDeletePalletChoice] = useState('');
   const [reviewingDuplicate, setReviewingDuplicate] = useState(null); // { xero, match }
+  const [selectedIds, setSelectedIds] = useState(new Set());
+  const [showBulkDeleteConfirm, setShowBulkDeleteConfirm] = useState(false);
 
   const queryClient = useQueryClient();
 
@@ -177,6 +180,28 @@ export default function DispatchHub() {
   const handleSearch = (val) => { setSearch(val); setPage(1); };
 
   const pagedFiltered = filtered.slice((page - 1) * pageSize, page * pageSize);
+
+  // Selection persists across page/filter changes so a multi-page pick is
+  // possible, but only ever shows checked state for rows still on screen.
+  const toggleSelected = (id) => {
+    setSelectedIds(prev => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id); else next.add(id);
+      return next;
+    });
+  };
+  const allPagedSelected = pagedFiltered.length > 0 && pagedFiltered.every(d => selectedIds.has(d.id));
+  const toggleSelectAllOnPage = () => {
+    setSelectedIds(prev => {
+      const next = new Set(prev);
+      if (allPagedSelected) {
+        pagedFiltered.forEach(d => next.delete(d.id));
+      } else {
+        pagedFiltered.forEach(d => next.add(d.id));
+      }
+      return next;
+    });
+  };
 
   // Exact-match deduction/restore — for a dispatch row that already has a
   // batch_number assigned (the normal case: DispatchForm always assigns a
@@ -513,6 +538,33 @@ export default function DispatchHub() {
     onError: (err) => toast.error(err.message || 'Failed to delete dispatch'),
   });
 
+  // Bulk version of deleteMutation — no pallet-override prompt per row
+  // (restoreStock/restoreToPallet are already best-effort and never throw
+  // on a missing/archived pallet, same as every other pallet reconciliation
+  // in this app; it just skips that one row's pallet update silently).
+  const bulkDeleteMutation = useMutation({
+    mutationFn: async (ids) => {
+      for (const id of ids) {
+        const dispatch = allDispatches.find(d => d.id === id);
+        if (!dispatch) continue;
+        if (DEDUCTED_STATUSES.has(dispatch.status)) await restoreStock(dispatch);
+        await db.Dispatch.delete(id);
+      }
+      return ids.length;
+    },
+    onSuccess: (count) => {
+      invalidateAll();
+      setSelectedIds(new Set());
+      setShowBulkDeleteConfirm(false);
+      toast.success(`${count} dispatch${count === 1 ? '' : 'es'} deleted and stock restored`);
+    },
+    onError: (err) => {
+      invalidateAll();
+      setShowBulkDeleteConfirm(false);
+      toast.error(err.message || 'Failed to delete some dispatches — check the list, some may already be gone');
+    },
+  });
+
   const [showXeroBackfill, setShowXeroBackfill] = useState(false);
   const [backfillDate, setBackfillDate] = useState('');
 
@@ -701,10 +753,24 @@ export default function DispatchHub() {
             </Select>
           </div>
         </div>
+        {selectedIds.size > 0 && (
+          <div className="hidden md:flex items-center justify-between gap-3 mb-3 px-3 py-2 rounded-lg border border-primary/30 bg-primary/5">
+            <p className="text-sm font-medium">{selectedIds.size} dispatch{selectedIds.size === 1 ? '' : 'es'} selected</p>
+            <div className="flex items-center gap-2">
+              <Button variant="ghost" size="sm" onClick={() => setSelectedIds(new Set())}>Clear</Button>
+              <Button variant="destructive" size="sm" className="gap-1.5" onClick={() => setShowBulkDeleteConfirm(true)}>
+                <Trash2 className="w-3.5 h-3.5" /> Delete Selected
+              </Button>
+            </div>
+          </div>
+        )}
         <div className="hidden md:block overflow-x-auto">
           <Table className="text-sm">
             <TableHeader>
               <TableRow>
+                <TableHead className="w-8">
+                  <Checkbox checked={allPagedSelected} onCheckedChange={toggleSelectAllOnPage} aria-label="Select all on this page" />
+                </TableHead>
                 <TableHead>Date</TableHead><TableHead>Source</TableHead><TableHead>Customer</TableHead><TableHead>Product</TableHead>
                 <TableHead>Batch</TableHead><TableHead>Bottles</TableHead><TableHead>LALs</TableHead><TableHead>Distance</TableHead>
                 <TableHead>Method</TableHead><TableHead>CO2e</TableHead><TableHead>Status</TableHead><TableHead></TableHead>
@@ -712,9 +778,14 @@ export default function DispatchHub() {
             </TableHeader>
             <TableBody>
               {filtered.length === 0 ? (
-                <TableRow><TableCell colSpan={12} className="text-center py-10 text-muted-foreground">No dispatches found</TableCell></TableRow>
+                <TableRow><TableCell colSpan={13} className="text-center py-10 text-muted-foreground">No dispatches found</TableCell></TableRow>
               ) : pagedFiltered.map((d, i) => (
-                <TableRow key={d.id || i}>
+                <TableRow key={d.id || i} data-state={d.id && selectedIds.has(d.id) ? 'selected' : undefined}>
+                  <TableCell>
+                    {d.id && (
+                      <Checkbox checked={selectedIds.has(d.id)} onCheckedChange={() => toggleSelected(d.id)} aria-label="Select dispatch" />
+                    )}
+                  </TableCell>
                   <TableCell>{(() => { try { const dt = new Date(d.dispatch_date?.replace(/-/g, '/')); return isNaN(dt) ? d.dispatch_date || '—' : format(dt, 'dd MMM yyyy'); } catch { return d.dispatch_date || '—'; } })()}</TableCell>
                   <TableCell><Badge variant={d.dispatched_from === 'Auckland 3PL' ? 'secondary' : 'outline'} className="text-xs">{d.dispatched_from || 'Bluff'}</Badge></TableCell>
                   <TableCell className="font-semibold">
@@ -1046,6 +1117,27 @@ export default function DispatchHub() {
               disabled={deleteMutation.isPending}
             >
               {deleteMutation.isPending ? 'Deleting…' : 'Delete & Restore Stock'}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <AlertDialog open={showBulkDeleteConfirm} onOpenChange={setShowBulkDeleteConfirm}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Delete {selectedIds.size} Dispatch{selectedIds.size === 1 ? '' : 'es'}?</AlertDialogTitle>
+            <AlertDialogDescription>
+              This will delete {selectedIds.size} selected dispatch{selectedIds.size === 1 ? '' : 'es'} and restore any deducted stock back to Finished Goods (and the pallet it came from, where that pallet still exists). This can't be undone.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              className="bg-destructive hover:bg-destructive/90"
+              onClick={() => bulkDeleteMutation.mutate([...selectedIds])}
+              disabled={bulkDeleteMutation.isPending}
+            >
+              {bulkDeleteMutation.isPending ? 'Deleting…' : `Delete ${selectedIds.size} & Restore Stock`}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
